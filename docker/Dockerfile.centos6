@@ -4,7 +4,8 @@ FROM --platform=linux/amd64 centos:6.10
 RUN sed -i -e 's/^mirrorlist/#mirrorlist/g' -e 's/^#baseurl=http:\/\/mirror.centos.org\/centos\/$releasever\//baseurl=https:\/\/linuxsoft.cern.ch\/centos-vault\/\/6.10\//g' /etc/yum.repos.d/CentOS-Base.repo
 
 # install dependencies
-RUN yum install -y \
+# The single CERN vault mirror intermittently times out a package download, so retry the whole install
+RUN for attempt in 1 2 3 4 5; do yum install -y \
  apr-devel \
  autoconf \
  automake \
@@ -18,7 +19,7 @@ RUN yum install -y \
  tar \
  unzip \
  wget \
- zip
+ zip && exit 0; yum clean all; sleep 15; done; exit 1
 
 
 # Downloading and installing SDKMAN!
@@ -27,11 +28,26 @@ RUN curl -s "https://get.sdkman.io" | bash
 ARG java_version="8.0.302-zulu"
 ENV JAVA_VERSION $java_version
 
+# JDKs SDKMAN! no longer serves (e.g. GraalVM CE 20.3.x) are fetched from java_url instead
+ARG java_url=""
+ARG native_image_url=""
+
 # Installing Java removing some unnecessary SDKMAN files
-RUN bash -c "source $HOME/.sdkman/bin/sdkman-init.sh && \
-    yes | sdk install java $JAVA_VERSION && \
-    rm -rf $HOME/.sdkman/archives/* && \
-    rm -rf $HOME/.sdkman/tmp/*"
+RUN if [ -n "$java_url" ]; then \
+      mkdir -p /root/.sdkman/candidates/java/$JAVA_VERSION && \
+      curl -sSfL "$java_url" | tar xz -C /root/.sdkman/candidates/java/$JAVA_VERSION --strip-components=1 && \
+      ln -sfn /root/.sdkman/candidates/java/$JAVA_VERSION /root/.sdkman/candidates/java/current && \
+      if [ -n "$native_image_url" ]; then \
+        curl -sSfL -o /tmp/native-image.jar "$native_image_url" && \
+        /root/.sdkman/candidates/java/current/bin/gu install -L /tmp/native-image.jar && \
+        rm -f /tmp/native-image.jar; \
+      fi; \
+    else \
+      bash -c "source $HOME/.sdkman/bin/sdkman-init.sh && \
+      yes | sdk install java $JAVA_VERSION && \
+      rm -rf $HOME/.sdkman/archives/* && \
+      rm -rf $HOME/.sdkman/tmp/*"; \
+    fi
 
 RUN echo 'export JAVA_HOME="/root/.sdkman/candidates/java/current"' >> ~/.bashrc
 RUN echo 'PATH=/jdk/bin:$PATH' >> ~/.bashrc
@@ -41,4 +57,4 @@ RUN yum clean all && \
     rm -rf /var/cache/yum
 
 # when the JDK is GraalVM install native-image
-RUN if [ -O /root/.sdkman/candidates/java/current/bin/gu ]; then /root/.sdkman/candidates/java/current/bin/gu install native-image; else echo "Not GraalVM, skip installation of native-image" ; fi
+RUN if [ -z "$native_image_url" ] && [ -O /root/.sdkman/candidates/java/current/bin/gu ]; then /root/.sdkman/candidates/java/current/bin/gu install native-image; else echo "Not GraalVM, skip installation of native-image" ; fi

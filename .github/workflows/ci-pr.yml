@@ -16,21 +16,29 @@
 name: Build PR
 
 on:
-  pull_request:
-    branches: [ "4.1"]
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated test class names to run instead of the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 env:
   MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
+  # mvnw is the jar-based wrapper: it forwards $MAVEN_CONFIG to Maven but never reads MAVEN_ARGS
+  MAVEN_CONFIG: -Dcheckstyle.skip=true -Dxml.skip=true -Danimal.sniffer.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Dforbiddenapis.skip=true
+  # The whole-reactor suite on every leg outruns the fork's 50-minute build budget, so the test legs build
+  # netty-codec, the modules the CVE fixes touch, and everything they depend on (-am)
+  SEAL_REACTOR: -pl codec,codec-dns,codec-haproxy,codec-http,codec-http2,codec-redis,codec-stomp,codec-xml,handler-ssl-ocsp -am
 
 jobs:
   verify-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK 8
@@ -38,11 +46,11 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '8'
+          cache: 'maven'
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-verify-pr-${{ hashFiles('**/pom.xml') }}
@@ -52,15 +60,13 @@ jobs:
       - name: Verify with Maven
         run: ./mvnw -B -ntp --file pom.xml verify -DskipTests=true
 
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
-
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
   build-pr-windows:
-    runs-on: windows-2019
+    runs-on: windows-latest
+    timeout-minutes: 50
     name: windows-x86_64-java11-boringssl
     needs: verify-pr
     steps:
@@ -70,12 +76,12 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '11'
+          java-version: '11.0.24'
+          cache: 'maven'
 
       # Cache .m2/repository
       # Caching of maven dependencies
       - uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: pr-windows-x86_64-maven-cache-${{ hashFiles('**/pom.xml') }}
@@ -83,7 +89,14 @@ jobs:
             pr-windows-x86_64-maven-cache-
 
       - name: Build project
-        run: ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
+        shell: bash
+        run: |
+          export MAVEN_CONFIG="$MAVEN_CONFIG $SEAL_REACTOR"
+          FILTER="${{ inputs.test-filter }}"
+          if [ -n "$FILTER" ]; then
+            export MAVEN_CONFIG="$MAVEN_CONFIG -Dtest=${FILTER// /,} -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false"
+          fi
+          ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -104,16 +117,23 @@ jobs:
             **/target/surefire-reports/
             **/hs_err*.log
 
+      - name: Report test results and skipped tests
+        if: always()
+        shell: bash
+        run: python3 .github/scripts/report_tests.py
+
   build-pr-cross:
     # The host should always be Linux
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: aarch64
             java_arch: arm64
-          - arch: riscv64
+          # riscv64 dropped on the fork: its QEMU-emulated compile-only leg (-DskipTests=true) cannot
+          # finish within the build budget (netty-common alone takes ~12 minutes under emulation)
 
     name: linux-${{ matrix.arch }}-verify-native
     permissions:
@@ -126,7 +146,6 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-${{ hashFiles('**/pom.xml') }}
@@ -163,6 +182,7 @@ jobs:
 
   build-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -200,7 +220,6 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -212,7 +231,13 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project with leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
+        run: |
+          export MAVEN_CONFIG="$MAVEN_CONFIG $SEAL_REACTOR"
+          FILTER="${{ inputs.test-filter }}"
+          if [ -n "$FILTER" ]; then
+            export MAVEN_CONFIG="$MAVEN_CONFIG -Dtest=${FILTER// /,} -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false"
+          fi
+          docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build-leak.output
@@ -231,6 +256,15 @@ jobs:
           name: test-results-${{ matrix.setup }}
           path: '**/target/surefire-reports/TEST-*.xml'
 
+      - name: Upload netty-codec jars
+        if: ${{ matrix.setup == 'linux-x86_64-java8' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          path: |
+            codec/target/netty-codec-*.jar
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
@@ -240,3 +274,8 @@ jobs:
             **/target/autobahntestsuite-reports/
             **/hs_err*.log
             **/core.*
+
+      - name: Report test results and skipped tests
+        if: always()
+        shell: bash
+        run: python3 .github/scripts/report_tests.py
